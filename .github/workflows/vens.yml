@@ -1,0 +1,76 @@
+name: vens CVE prioritization
+
+on:
+  workflow_dispatch:
+    inputs:
+      llm-provider:
+        description: "LLM backend"
+        default: "openai"
+        type: choice
+        options: [openai, mock]
+      target-image:
+        description: "Image to scan"
+        default: "rust:1.92.0-slim-trixie"
+
+permissions:
+  contents: read
+
+jobs:
+  prioritize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Install trivy v0.69.3
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          ver=0.69.3
+          tarball="trivy_${ver}_Linux-64bit.tar.gz"
+          base="https://github.com/aquasecurity/trivy/releases/download/v${ver}"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "${tarball}" "${base}/${tarball}"
+          curl -fsSL --proto '=https' --tlsv1.2 -o checksums.txt "${base}/trivy_${ver}_checksums.txt"
+          grep -F "${tarball}" checksums.txt | shasum -a 256 -c -
+          tar -xzf "${tarball}" trivy
+          chmod +x trivy
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Scan ${{ inputs.target-image }}
+        run: |
+          trivy image --quiet --format json --output report.json "${{ inputs.target-image }}"
+          echo "CVE count: $(jq '[.Results[]?.Vulnerabilities[]? | .VulnerabilityID] | unique | length' report.json)"
+
+      - name: Prioritize with vens
+        id: vens
+        uses: venslabs/vens-action@2356af224275e7c70868afd2d98550dd79a988e3  # main pre-v0.1.0
+        with:
+          version: v0.3.2
+          config-file: .vens/config.yaml
+          input-report: report.json
+          sbom-serial-number: ${{ vars.SBOM_SERIAL }}
+          llm-provider: ${{ inputs.llm-provider }}
+          llm-model: gpt-4o-mini
+          llm-api-key: ${{ secrets.OPENAI_API_KEY }}
+          enrich: "true"
+
+      - name: Summary
+        run: |
+          echo "## vens CVE prioritization — ${{ inputs.target-image }}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Severity | Count |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "|---|---|" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| critical | ${{ steps.vens.outputs.count-critical }} |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| high | ${{ steps.vens.outputs.count-high }} |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| medium | ${{ steps.vens.outputs.count-medium }} |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| low | ${{ steps.vens.outputs.count-low }} |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| info | ${{ steps.vens.outputs.count-info }} |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "VEX: \`${{ steps.vens.outputs.vex-file }}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vens-output
+          path: |
+            report.json
+            ${{ steps.vens.outputs.vex-file }}
+            ${{ steps.vens.outputs.enriched-report }}

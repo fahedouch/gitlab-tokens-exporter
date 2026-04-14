@@ -1,0 +1,8 @@
+project:
+  name: "gitlab-tokens-exporter"
+  description: "Prometheus exporter for the status of GitLab tokens."
+context:
+  exposure: "private"
+  data_sensitivity: "high"
+  business_criticality: "medium"
+  notes: "Runs inside the cluster alongside Prometheus. Handles GitLab API tokens — credential leakage would be impactful. Not internet-facing."

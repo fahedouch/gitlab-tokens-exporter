@@ -1,18 +1,32 @@
 name: Release
+
 on:
   push:
     branches:
       - main
 
 jobs:
-  release:
-    name: Release
-    runs-on: ubuntu-24.04
+
+  # Release unpublished packages.
+  release-plz-release:
+    if: ${{ github.repository_owner == 'cnieg' }}
+    name: Release-plz release
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+
+      - name: Show toolchain version
+        run: rustup show active-toolchain -v
+
+      - &checkout
+        name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run Clippy
         run: cargo clippy --no-deps -- -Dwarnings
@@ -26,63 +40,68 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
       - name: Run tests
-        run: cargo test
+        run: GITLAB_HOSTNAME=hostname GITLAB_TOKEN=glpat-XXX OWNED_ENTITIES_ONLY=yes cargo test
 
-      - name: Install GitVersion
-        uses: gittools/actions/gitversion/setup@v4.2.0
+      - name: Run release-plz
+        id: release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create GitVersion.yml
-        run: |
-          cat <<EOF > GitVersion.yml
-          major-version-bump-message: '(breaking|major|incompatible):'
-          minor-version-bump-message: '(feature|minor|enhancement|new|update|improvement|upgrade|feat):'
-          patch-version-bump-message: '(fix|patch|bugfix|hotfix|correction|adjustment|tweak):'
-          no-bump-message: '(none|skip|no-release|trivial|docs|documentation|style|refactor|chore|chore\(deps\)|test):'
-          EOF
-
-      - name: Run GitVersion
-        id: gitversion
-        uses: gittools/actions/gitversion/execute@v4.2.0
-
-      - name: Display GitVersion majorMinorPatch
-        run: |
-          echo "majorMinorPatch : ${{ env.majorMinorPatch }}"
+      - name: Get release version
+        if: ${{ steps.release-plz.outputs.releases != '[]' }}
+        id: release-version
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: echo version=$(echo "$RELEASES" | jq -r '. | last .version') >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        if: ${{ steps.release-plz.outputs.releases != '[]' }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        if: ${{ steps.release-plz.outputs.releases != '[]' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Push docker image release
-        uses: docker/build-push-action@v6
+      - name: Push OCI image
+        if: ${{ steps.release-plz.outputs.releases != '[]' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: cnieg/gitlab-tokens-exporter:${{ env.majorMinorPatch }},cnieg/gitlab-tokens-exporter:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Create tag
-        uses: rickstaa/action-create-tag@v1.7.2
-        with:
-          tag: ${{ env.majorMinorPatch }}
-          force_push_tag: true
-
-      - name: Create a GitHub release
-        uses: ncipollo/release-action@v1.20.0
-        with:
-          generateReleaseNotes: true
-          tag: ${{ env.majorMinorPatch }}
+          tags: cnieg/gitlab-tokens-exporter:${{ steps.release-version.outputs.version }},cnieg/gitlab-tokens-exporter:latest
 
       - name: Docker Hub Description
-        uses: peter-evans/dockerhub-description@v5
+        if: ${{ steps.release-plz.outputs.releases != '[]' }}
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
           repository: cnieg/gitlab-tokens-exporter
           readme-filepath: ./README_dockerhub.md
           short-description: ${{ github.event.repository.description }}
+
+  # Create a PR with the new versions and changelog, preparing the next release.
+  release-plz-pr:
+    if: ${{ github.repository_owner == 'cnieg' }}
+    name: Release-plz PR
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - *checkout
+      - name: Run release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

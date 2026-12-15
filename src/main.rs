@@ -1,14 +1,15 @@
 //! Export the number of days before GitLab tokens expire as Prometheus metrics.
 
-mod error;
+mod config;
 mod gitlab;
 mod prometheus_metrics;
 mod state_actor;
 mod timer;
 
+use std::sync::LazyLock;
+
+use anyhow::{Context as _, anyhow};
 use axum::{Router, extract::State, http::StatusCode, routing::get};
-use core::future::IntoFuture as _; // To be able to use into_future()
-use std::io::Error;
 use tokio::{
     net::TcpListener,
     select,
@@ -19,7 +20,7 @@ use tracing::{info, instrument};
 use tracing_subscriber::EnvFilter;
 
 use crate::state_actor::{ActorState, Message, gitlab_tokens_actor};
-use crate::timer::timer_actor;
+use crate::{config::CONFIG, timer::timer_actor};
 
 /// Handles `/metrics` requests
 async fn get_gitlab_tokens_handler(
@@ -33,8 +34,8 @@ async fn get_gitlab_tokens_handler(
     // Ignore send errors. If this send fails, so does the
     // recv.await below. There's no reason to check for the
     // same failure twice.
-    #[expect(clippy::let_underscore_must_use, reason = "Ignore send errors")]
-    #[expect(clippy::let_underscore_untyped, reason = "Ignore send errors type")]
+    #[expect(clippy::let_underscore_must_use, reason = "ignore send errors")]
+    #[expect(clippy::let_underscore_untyped, reason = "ignore send errors type")]
     let _ = sender.send(msg).await;
 
     match recv.await {
@@ -52,15 +53,20 @@ async fn root_handler() -> &'static str {
     "I'm Alive :D"
 }
 
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "Because clippy is not happy with the tokio::select macro #1"
-)]
+/// This function waits for a 'SIGTERM' signal
+#[expect(clippy::expect_used, reason = "exit if we can't create a listener")]
+async fn shutdown_signal() {
+    let mut sigterm_stream =
+        signal(SignalKind::terminate()).expect("failed to create a SIGTERM listener");
+
+    sigterm_stream.recv().await;
+}
+
 #[tokio::main(flavor = "current_thread")]
 #[instrument]
-async fn main() -> Result<(), Error> {
+async fn main() -> Result<(), anyhow::Error> {
     // Configure tracing_subscriber with a custom formatter
-    #[expect(clippy::absolute_paths, reason = "Only call to this function")]
+    #[expect(clippy::absolute_paths, reason = "only call to this function")]
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")),
@@ -72,8 +78,8 @@ async fn main() -> Result<(), Error> {
         )
         .init();
 
-    // An infinite stream of 'SIGTERM' signals.
-    let mut sigterm_stream = signal(SignalKind::terminate())?;
+    // Forces the evaluation of this lazy value. if Config::new() fails, the program will crash
+    LazyLock::force(&CONFIG);
 
     // Create a channel and then our main actor, gitlab_tokens_actor()
     let (sender, receiver) = mpsc::channel(8);
@@ -87,29 +93,29 @@ async fn main() -> Result<(), Error> {
         .route("/metrics", get(get_gitlab_tokens_handler))
         .with_state(sender);
 
-    let listener = TcpListener::bind("0.0.0.0:3000").await?;
+    let listener = TcpListener::bind("0.0.0.0:3000")
+        .await
+        .context("failed to bind to port 3000")?;
 
-    let local_addr = listener.local_addr()?;
+    let local_addr = listener
+        .local_addr()
+        .context("failed to get local addr from listener")?;
 
     info!("listening on {local_addr}");
 
     // We are waiting for one of the following :
-    // - a SIGTERM signal
     // - the state actor to finish/panic
     // - the timer actor to finish/panic
-    // - the axum server to finish
+    // - the axum server to finish/be interrupted by a SIGTERM
     select! {
-        _ = sigterm_stream.recv() => {
-            return Err(Error::other("Received a SIGTERM signal!"));
-        },
         _ = gitlab_tokens_actor_handle => {
-            return Err(Error::other("The state actor died!"));
+            return Err(anyhow!("the state actor died!"));
         },
         _ = timer_actor_handle => {
-            return Err(Error::other("The timer actor died!"));
+            return Err(anyhow!("the timer actor died!"));
         },
-        _ = axum::serve(listener, app).into_future() => {
-            return Err(Error::other("The server died!"));
+        _ = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()) => {
+            return Err(anyhow!("the server received a SIGTERM or died!"));
         }
     }
 }

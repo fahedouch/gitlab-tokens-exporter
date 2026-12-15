@@ -5,12 +5,15 @@ on:
 jobs:
   release:
     name: Build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     if: github.event.pull_request.draft == false
     steps:
 
+      - name: Show toolchain version
+        run: rustup show active-toolchain -v
+
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -26,36 +29,14 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
       - name: Run tests
-        run: cargo test
-
-      - name: Install GitVersion
-        uses: gittools/actions/gitversion/setup@v4.2.0
-
-      - name: Create GitVersion.yml
-        run: |
-          cat <<EOF > GitVersion.yml
-          major-version-bump-message: '(breaking|major|incompatible):'
-          minor-version-bump-message: '(feature|minor|enhancement|new|update|improvement|upgrade|feat):'
-          patch-version-bump-message: '(fix|patch|bugfix|hotfix|correction|adjustment|tweak):'
-          no-bump-message: '(none|skip|no-release|trivial|docs|documentation|style|refactor|chore|chore\(deps\)|test):'
-          EOF
-
-      - name: Run GitVersion
-        id: gitversion
-        uses: gittools/actions/gitversion/execute@v4.2.0
-
-      - name: Display GitVersion majorMinorPatch
-        run: |
-          echo "majorMinorPatch : ${{ env.majorMinorPatch }}"
+        run: GITLAB_HOSTNAME=hostname GITLAB_TOKEN=glpat-XXX OWNED_ENTITIES_ONLY=yes cargo test
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Push docker image release
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           platforms: linux/amd64,linux/arm64
           push: false
           tags: cnieg/gitlab-tokens-exporter:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
